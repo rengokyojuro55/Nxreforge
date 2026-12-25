@@ -26,7 +26,7 @@ on:
       game_name:
         description: "Game name (letters, numbers, dashes)"
         required: true
-        default: "mygame"
+        default: "naruto-storm-4"
       base_format:
         description: "Base format (must match your file)"
         required: true
@@ -34,12 +34,12 @@ on:
         options:
           - nsz
           - nsp
-        default: "nsz"
+        default: "nsp"
       split_romfs:
         description: "Split RomFS out of the IPA"
         required: false
         type: boolean
-        default: false
+        default: true
       upload_host:
         description: "Upload host"
         required: true
@@ -450,6 +450,36 @@ jobs:
           shutil.copyfile(source, target / "gl_capture.tsv")
           print(f"UI shader list copied to {target}")
 
+          # NXNative collects the UI shaders by booting the game, which needs Metal 4:
+          # GitHub's virtual Macs cannot do it. When the sources are plain text in the
+          # game's own code, read them there instead. Each one is accepted only if its
+          # hash is in the list, so it is exactly the text the game would compile.
+          reader = '''
+          def storm4_static_glsl(d, want):
+              """The listed GLSL sources found as text in the code modules: {capture file name: source}"""
+              texts, heads = set(), {b"", b"#version 300 es\\n", b"#version 310 es\\n", b"#version 320 es\\n"}
+              for f in sorted((d / "ExeFS").iterdir()):
+                  if not f.is_file(): continue
+                  try: m = nso.load(f.read_bytes(), str(f))
+                  except Exception: continue
+                  for mo, sz in m.segments[1:]:
+                      for t in bytes(m.image[mo:mo + sz]).split(bytes(1)):
+                          if re.search(rb"void\\s+main\\s*\\(", t):
+                              i = t.find(b"#version"); texts.add(t)
+                              if i > 0: texts.add(t[i:])
+                          elif (i := t.find(b"#version")) >= 0 and len(t) - i < 4096:
+                              heads |= {t[i:], t[i:] + b"\\n"}
+              found = {}
+              for h in heads:
+                  for t in texts:
+                      key = hashlib.sha256(h + t).hexdigest()[:16]
+                      for name in (key + ".vert", key + ".frag"):
+                          if name in want: found[name] = h + t
+              say(f"UI shaders read from the game code: {len(found)} of {len(want)} ({len(texts)} GLSL texts, {len(heads)} headers)")
+              return found
+
+
+          '''
           script = repo / "scripts/build_ipa_from_nsp.py"
           text = script.read_text(encoding="utf-8")
           changes = [
@@ -457,6 +487,15 @@ jobs:
               ("\nCAPTURE_SECS = 120 ", "\nCAPTURE_SECS = 1200 "),
               # If the USA code is identical to the other release, its profile is derived: keep the list there too.
               ("shader_only and p.name == 'gl_capture.tsv'", "p.name == 'gl_capture.tsv'"),
+              ("\ndef capture_shaders(", "\n" + reader.lstrip("\n") + "def capture_shaders("),
+              ("    if api == 'gl': require_glslang(env)\n",
+               "    if api == 'gl': require_glslang(env)\n"
+               "    if api == 'gl' and want:\n"
+               "        static = storm4_static_glsl(d, want)\n"
+               "        if set(static) >= want:\n"
+               "            part = d / 'gl_capture.partial'; rmtree(part); part.mkdir(parents=True)\n"
+               "            for n, t in static.items(): (part / n).write_bytes(t)\n"
+               "            swap_in(part, out); PROG.end(f'{len(static)} shaders, without booting the game'); return out\n"),
           ]
           for old, new in changes:
               if text.count(old) != 1:
@@ -471,42 +510,19 @@ jobs:
         env:
           DM_NO_BC_ASTC: all
           GAME_NAME: ${{ inputs.game_name }}
-          STORM4_USA_UI: ${{ inputs.storm4_usa_ui }}
         run: |
           set -euo pipefail
           build() {
             "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py "$RUNNER_TEMP/game_nsp" -k "$RUNNER_TEMP/prod.keys" --allow-other-metal -o "$RUNNER_TEMP/$GAME_NAME.ipa"
           }
           if ! build; then
-            [ "$STORM4_USA_UI" = "true" ] || exit 1
-            # The USA update may use slightly different UI shaders. If nearly all of
-            # them were collected, keep the ones this version really has and try once
-            # more; the finished stages are reused.
-            "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          USA = "010084D00CF5E000"
-          work = Path(os.environ["RUNNER_TEMP"]) / "game_nsp" / f"{USA}_build"
-          table = work / "profile" / USA / "gl_capture.tsv"
-          name = re.compile(r"[0-9a-f]{16}\.(vert|frag)")
-          found = {p.name for d in work.glob("extract/v*/gl_capture.partial") for p in d.iterdir() if name.fullmatch(p.name)}
-          if not table.is_file() or not found:
-              raise SystemExit("::error::The build failed for a reason other than the UI shader list. See the messages above.")
-          wanted = {l.strip() for l in table.read_text().splitlines() if l.strip() and not l.startswith("#")}
-          logs = work / "logs"
-          logs.mkdir(exist_ok=True)
-          (logs / "storm4_ui_report.txt").write_text(
-              f"expected {len(wanted)}, collected {len(found)}\n\nmissing:\n" + "\n".join(sorted(wanted - found))
-              + "\n\nnew:\n" + "\n".join(sorted(found - wanted)) + "\n")
-          print(f"UI shaders: expected {len(wanted)}, collected {len(found)}, missing {len(wanted - found)}, new {len(found - wanted)}")
-          if len(found) < 0.9 * len(wanted):
-              raise SystemExit("::error::Too few UI shaders were collected: the game stopped early or the Mac was too slow.")
-          table.write_text("# UI shaders collected from this version.\n" + "\n".join(sorted(found)) + "\n")
-          print("::warning::UI shader list adapted to this version; building once more.")
-          PY
-            build
+            # The start of the capture log says why the game could not boot.
+            for log in "$RUNNER_TEMP"/game_nsp/*_build/logs/gl_capture.log; do
+              [ -f "$log" ] || continue
+              echo "---- first messages of gl_capture.log ----"
+              grep -n -m 40 -iE '\[RED\]|metal|abort|fatal' "$log" | cut -c1-400 || true
+            done
+            exit 1
           fi
           test -s "$RUNNER_TEMP/$GAME_NAME.ipa"
           ls -lh "$RUNNER_TEMP/$GAME_NAME.ipa"
