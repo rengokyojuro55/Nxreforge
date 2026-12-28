@@ -74,6 +74,11 @@ on:
           - brush
           - outline
         default: "pill"
+      a16_ui_fix:
+        description: "A15 / A16 iPhones: convert the UI's BC textures"
+        required: false
+        type: boolean
+        default: true
       storm4_usa_ui:
         description: "Naruto Storm 4 USA (010084D00CF5E000): includi l'interfaccia"
         required: false
@@ -177,9 +182,116 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: mianmuhammadse/nxnative
-          ref: no-bc
+          # The no-bc commit of 2026-12-24, the one Storm 4 was seen working with.
+          ref: d8555888553f01a0d94d4ef4966621f5e4e3e44e
           path: nxnative
           persist-credentials: false
+
+      # A15 and A16 GPUs cannot read BC textures, and Metal ends the app when one is
+      # made. NXNative No-BC converts them for NVN and Vulkan but not for OpenGL,
+      # which draws Storm 4's UI. This adds the conversion there, with the same
+      # converters. Phones that read BC (A17 Pro and later) do not use it.
+      - name: A15 / A16 - convert the UI textures
+        if: inputs.a16_ui_fix
+        run: |
+          set -euo pipefail
+          python3 - nxnative/dm/gfx/gl/hle_gl.m <<'PY'
+          import sys
+          from pathlib import Path
+          src = Path(sys.argv[1]); s = src.read_text(encoding="utf-8")
+          def rep(a, b):
+              global s
+              if s.count(a) != 1:
+                  raise SystemExit("::error::NXNative's OpenGL layer changed: the A15/A16 UI fix no longer applies. Start again with 'A15 / A16 UI fix' turned off, or update build.yml.")
+              s = s.replace(a, b)
+          rep('#include "../nvn/host_msl.h"\n', '#include "../nvn/host_msl.h"\n#include "../tex/nvn_bc2astc.h"\n#include "../tex/nvn_bcdec.h"\n')
+          rep('static void tex_write(tex_t *t, int face, int lv, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, const void *data, size_t pitch);\n', r'''static void tex_write(tex_t *t, int face, int lv, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, const void *data, size_t pitch);
+          // ---------- BC textures on a GPU without BC (A15 / A16) ----------
+          // Metal aborts the process on a BC pixel format there. As in the Vulkan layer (hle_vk.m, bc_store): BC1-3 are stored as ASTC 4x4, the other BC formats and 3D
+          // textures decompressed. The texture keeps its GL format (t->fmt); only the Metal format and the bytes written to it differ
+          enum { GLBC_NONE, GLBC_ASTC, GLBC_UNPACK };
+          static uint32_t glbc_nvn(int f) {   // the NVN number of a BC format (the converters' names), 0 for any other
+              switch (f) {
+              case F_BC1_RGB: return 0x41;  case F_BC1: return 0x42;       case F_BC2: return 0x43;       case F_BC3: return 0x44;
+              case F_BC1_SRGB: return 0x46; case F_BC2_SRGB: return 0x47;  case F_BC3_SRGB: return 0x48;
+              case F_BC4: return 0x49;      case F_BC4S: return 0x4a;      case F_BC5: return 0x4b;       case F_BC5S: return 0x4c;
+              case F_BC7: return 0x4d;      case F_BC7_SRGB: return 0x4e;  case F_BC6S: return 0x4f;      case F_BC6U: return 0x50;
+              default: return 0;
+              }
+          }
+          static int glbc_store(int f, GLenum target, uint32_t *pf, int *bpp) {
+              uint32_t nf = f >= 0 ? glbc_nvn(f) : 0; int kind, mode;
+              *bpp = 0;
+              if (!nf || !mtl_no_bc()) return GLBC_NONE;
+              mode = mtl_no_bc_astc_mode();
+              if (mode && target != GL_TEXTURE_3D && nvn_bc_astc_fmt(nf, pf, &kind) && (mode == 2 || kind == 1)) return GLBC_ASTC;
+              return nvn_bc_unpacked(nf, pf, bpp) ? GLBC_UNPACK : GLBC_NONE;
+          }
+          // w x h texels of BC blocks (pitch bytes per block row) as the texture stores them: a malloc'd copy, its row pitch and rows
+          static void *glbc_convert(int f, int how, int bpp, const void *data, size_t pitch, uint32_t w, uint32_t h, size_t *dp, size_t *rows) {
+              *dp = how == GLBC_ASTC ? (size_t)((w + 3) / 4) * 16 : (size_t)w * (size_t)bpp;
+              *rows = how == GLBC_ASTC ? (h + 3) / 4 : h;
+              uint8_t *out = calloc(1, *dp * *rows + 1);
+              if (!out) die("[gl] out of memory converting a BC texture");
+              if (how == GLBC_ASTC) nvn_bc2astc(glbc_nvn(f), data, pitch, w, h, out, *dp);
+              else nvn_bc_decode(glbc_nvn(f), data, pitch, w, h, out, *dp);
+              return out;
+          }
+          ''')
+          rep('''        td.pixelFormat = m->pf; td.width = t->w; td.height = faces == 6 ? t->w : t->h;
+          ''', '''        uint32_t bc_pf = 0; int bc_bpp = 0, bc_how = glbc_store(t->fmt, t->target, &bc_pf, &bc_bpp);
+                  td.pixelFormat = bc_how ? (MTLPixelFormat)bc_pf : m->pf; td.width = t->w; td.height = faces == 6 ? t->w : t->h;
+                  if (bc_how) { static int once; if (!once++) GLOG("no BC on this GPU: OpenGL's BC textures are converted at upload (first: %ux%u %s)", t->w, t->h, m->name); }
+          ''')
+          rep('''                    tex_write(t, arr ? (int)k : f, l, 0, 0, vol ? k : 0, p->w, p->h, (uint8_t *)p->data + k * layer, p->pitch);
+                      }
+          ''', '''                    tex_write(t, arr ? (int)k : f, l, 0, 0, vol ? k : 0, p->w, p->h, (uint8_t *)p->data + k * layer, p->pitch);
+                      } else if (bc_how == GLBC_ASTC) {   // storage with no data yet: zero BC blocks, as an all-zero ASTC block is invalid
+                          uint32_t lw = umax(1, t->w >> l), lh = umax(1, (faces == 6 ? t->w : t->h) >> l);
+                          size_t zp = fmt_pitch(t->fmt, lw); void *zero = calloc(1, zp * fmt_rows(t->fmt, lh) + 1);
+                          if (zero) for (uint32_t k = 0; k < (arr ? t->d : 1); k++) tex_write(t, arr ? (int)k : f, l, 0, 0, 0, lw, lh, zero, zp);
+                          free(zero);
+                      }
+          ''')
+          rep('''    g_n_up++;
+              size_t rows = fmt_rows(t->fmt, h);
+              if (t->use <= atomic_load(&g_done) && t->tex.storageMode == MTLStorageModeShared) {
+          ''', '''    g_n_up++;
+              size_t rows = fmt_rows(t->fmt, h);
+              uint32_t bc_pf = 0; int bc_bpp = 0, bc_how = glbc_store(t->fmt, t->target, &bc_pf, &bc_bpp);
+              void *bc = bc_how ? glbc_convert(t->fmt, bc_how, bc_bpp, data, pitch, w, h, &pitch, &rows) : NULL;
+              if (bc) data = bc;
+              if (t->use <= atomic_load(&g_done) && t->tex.storageMode == MTLStorageModeShared) {
+          ''')
+          rep('''withBytes:data bytesPerRow:pitch bytesPerImage:t->target == GL_TEXTURE_3D ? pitch * rows : 0];
+                  return;
+          ''', '''withBytes:data bytesPerRow:pitch bytesPerImage:t->target == GL_TEXTURE_3D ? pitch * rows : 0];
+                  free(bc); return;
+          ''')
+          rep('''    memcpy((uint8_t *)st.contents + off, data, pitch * rows);
+              id<MTLCommandBuffer> cb;
+              if (t->use >= g_serial)''', '''    memcpy((uint8_t *)st.contents + off, data, pitch * rows);
+              free(bc);
+              id<MTLCommandBuffer> cb;
+              if (t->use >= g_serial)''')
+          rep('''        int through_buffer = src.pixelFormat != dst.pixelFormat;
+          ''', '''        if ((glbc_nvn((int)(sf - g_fmt)) || glbc_nvn((int)(df - g_fmt))) && (sf->kind != df->kind || src.pixelFormat != dst.pixelFormat) && mtl_no_bc()) {
+                      RED1("glCopyImageSubData between %s and %s on a GPU without BC not implemented", sf->name, df->name);
+                      gl_error_at(GL_INVALID_OPERATION, "glCopyImageSubData"); return;
+                  }
+                  int through_buffer = src.pixelFormat != dst.pixelFormat;
+          ''')
+          rep('''    if (level < 0 || level >= t->levels) { gl_error(GL_INVALID_VALUE); return; }
+              if (!data) return;
+              @autoreleasepool {
+                  uint32_t w = umax(1, t->w >> level)''', '''    if (level < 0 || level >= t->levels) { gl_error(GL_INVALID_VALUE); return; }
+              if (!data) return;
+              if (glbc_nvn(t->fmt) && mtl_no_bc()) { RED1("glGetCompressedTexImage of %s on a GPU without BC not implemented", g_fmt[t->fmt].name); gl_error(GL_INVALID_OPERATION); return; }
+              @autoreleasepool {
+                  uint32_t w = umax(1, t->w >> level)''')
+          src.write_text(s, encoding="utf-8")
+          print("A15/A16 UI fix applied to", src)
+          PY
 
       - name: Apply theme (optional)
         if: inputs.theme_color != ''
